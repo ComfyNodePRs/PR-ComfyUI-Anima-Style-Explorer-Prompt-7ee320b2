@@ -3,7 +3,6 @@ import { app } from "../../scripts/app.js";
 let sidebar = null;
 let iframe = null;
 
-// 🍞 优雅的全局微型提示框（Toast）- 非阻塞，绝对安全
 function showToast(message) {
     let toast = document.getElementById('anima-toast');
     if (!toast) {
@@ -20,7 +19,6 @@ function showToast(message) {
 function createAnimaSidebar() {
     if (sidebar) return;
 
-    // 1. 创建主侧边栏容器
     sidebar = document.createElement("div");
     sidebar.id = "anima-style-explorer-sidebar";
     sidebar.style.position = "fixed";
@@ -37,7 +35,6 @@ function createAnimaSidebar() {
     sidebar.style.flexDirection = "column";
     sidebar.style.borderLeft = "2px solid #3f3f46";
 
-    // 2. 头部标题
     const header = document.createElement("div");
     header.style.display = "flex";
     header.style.justifyContent = "space-between";
@@ -48,7 +45,7 @@ function createAnimaSidebar() {
     header.style.color = "#ffffff";
     header.style.fontSize = "13px";
     header.style.fontWeight = "bold";
-    header.innerText = "Anima Style Explorer";
+    header.innerText = "Anima Style Explorer (离线版)";
 
     const closeBtn = document.createElement("button");
     closeBtn.innerText = "✕";
@@ -60,7 +57,6 @@ function createAnimaSidebar() {
     header.appendChild(closeBtn);
     sidebar.appendChild(header);
 
-    // 3. 搜索与控制面板
     const searchPanel = document.createElement("div");
     searchPanel.style.display = "flex";
     searchPanel.style.flexDirection = "column";
@@ -75,7 +71,6 @@ function createAnimaSidebar() {
     inputLabel.style.fontSize = "11px";
     searchPanel.appendChild(inputLabel);
 
-    // 第一排按钮：外网检索
     const btnContainer = document.createElement("div");
     btnContainer.style.display = "flex";
     btnContainer.style.gap = "10px";
@@ -85,7 +80,6 @@ function createAnimaSidebar() {
             const clipboardText = await navigator.clipboard.readText();
             let searchUrl = targetSite === "dobooru" ? "https://danbooru.donmai.us/" : "https://e-hentai.org/";
             if (clipboardText && clipboardText.trim() !== "") {
-                // 🛡️ 【安全符号洗涤器】彻底干掉开头的 @ 和所有地方的反斜杠 \
                 let baseCleanName = clipboardText.replace(/^@/, "").replace(/\\/g, "").trim();
                 if (targetSite === "dobooru") {
                     let cleanNameDB = baseCleanName.replace(/\s+/g, "_");
@@ -123,7 +117,6 @@ function createAnimaSidebar() {
     btnContainer.appendChild(btnEHentai);
     searchPanel.appendChild(btnContainer);
 
-    // 第二排按钮：自动寻轨填入 ComfyUI 节点
     const btnFillNode = document.createElement("button");
     btnFillNode.innerHTML = "✍️ 将已复制画师自动填入选中节点";
     btnFillNode.style = "width: 100%; background: #eab308; color: #1c1c1f; border: none; padding: 7px 0; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 12px; margin-top: 2px; transition: background 0.2s;";
@@ -145,7 +138,6 @@ function createAnimaSidebar() {
 
             for (const nodeId in canvas.selected_nodes) {
                 const node = canvas.selected_nodes[nodeId];
-                // 🔄 此处已修改：只针对新拆分出来的 Template 1 节点生效
                 if (node.comfyClass === "Anima2BPromptTemplate1") {
                     let isFilled = false;
                     for (let i = 1; i <= 10; i++) {
@@ -178,9 +170,9 @@ function createAnimaSidebar() {
     searchPanel.appendChild(btnFillNode);
     sidebar.appendChild(searchPanel);
 
-    // 4. 原作者风格浏览器嵌套
+    // 🌟 100% 本地运行核心更改：不再连外网，直接访问本地挂载路径
     iframe = document.createElement("iframe");
-    iframe.src = "https://thetacursed.github.io/Anima-Style-Explorer/";
+    iframe.src = "/anima_assets/index.html"; 
     iframe.setAttribute("allow", "clipboard-read; clipboard-write"); 
     iframe.style.width = "100%";
     iframe.style.height = "calc(100% - 135px)";
@@ -191,16 +183,50 @@ function createAnimaSidebar() {
     document.body.appendChild(sidebar);
 }
 
-function showAnimaSidebar() {
-    createAnimaSidebar();
-    sidebar.style.transform = "translateX(0%)";
+// 🌟 核心流程逻辑更改：打开前自动校验离线图库，不存在则提醒一键下载
+async function showAnimaSidebar() {
+    try {
+        const res = await fetch("/anima/check_db");
+        const status = await res.json();
+
+        if (!status.ready) {
+            const confirmDownload = window.confirm(
+                "【Anima 2B Style Explorer 风格图库】\n\n" +
+                "检测到本地尚未安装全量风格图库（大小约 1.0 GB，包含 40,000+ 画师缩略图与索引）。\n\n" +
+                "是否立即自动从镜像端下载离线包并解压到节点目录？\n" +
+                "（下载完成后将实现 100% 离线运行）"
+            );
+
+            if (confirmDownload) {
+                showToast("⏳ 后台已开始下载并自动解压图库数据，请稍候...");
+                const dlRes = await fetch("/anima/download_db", { method: "POST" });
+                const dlData = await dlRes.json();
+                
+                if (dlData.success) {
+                    showToast("🎉 离线图库安装完毕！正在为您打开风格浏览器...");
+                } else {
+                    alert("❌ 图库下载失败，请手动下载离线包并解压至 style_db 目录。\n错误信息: " + dlData.error);
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        createAnimaSidebar();
+        if (iframe) iframe.src = "/anima_assets/index.html";
+        sidebar.style.transform = "translateX(0%)";
+
+    } catch (err) {
+        console.error(err);
+        showToast("❌ 无法连接到 ComfyUI 图库挂载服务！");
+    }
 }
 
 app.registerExtension({
     name: "Comfy.AnimaSidebarPlus",
     
     async setup() {
-        // ⚡ 异能 1：边缘悬停自动聚焦并排外网窗口
         window.addEventListener("mousemove", (e) => {
             if (e.clientX >= window.innerWidth - 30) {
                 if (window.Danbooru_E_Hentai_SplitWindow && !window.Danbooru_E_Hentai_SplitWindow.closed) {
@@ -209,7 +235,6 @@ app.registerExtension({
             }
         });
 
-        // ⚡ 异能 2：清爽安全的原生图片拖拽解析器（已合并最新防护机制）
         window.addEventListener("drop", async (event) => {
             let url = event.dataTransfer.getData("text/plain") || event.dataTransfer.getData("text/uri-list");
             const html = event.dataTransfer.getData("text/html");
@@ -269,7 +294,6 @@ app.registerExtension({
     },
 
     async nodeCreated(node) {
-        // 🔄 此处已修改：让“打开风格浏览器”按钮精准渲染在新拆分出来的 Template 1 节点底部
         if (node.comfyClass === "Anima2BPromptTemplate1") {
             node.addWidget(
                 "button", 
