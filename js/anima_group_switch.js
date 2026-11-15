@@ -1,33 +1,46 @@
-import { app } from "../../../scripts/app.js";
+import { app } from "../../scripts/app.js";
 
-// 辅助函数：根据节点位置精准找出其所在的 Group（组）
+// 辅助函数：判断节点坐标是否落在指定 Group 矩形范围内
+function isNodeInsideGroup(node, group) {
+    if (!node || !node.pos || !group || !group.pos || !group.size) return false;
+    const x = node.pos[0];
+    const y = node.pos[1];
+    return (
+        x >= group.pos[0] &&
+        x <= group.pos[0] + group.size[0] &&
+        y >= group.pos[1] &&
+        y <= group.pos[1] + group.size[1]
+    );
+}
+
+// 辅助函数：根据节点位置精准找出其所在的最内层 Group（支持嵌套组，优先匹配面积最小的组）
 function getGroupOfNode(node) {
     if (!node || !node.graph) return null;
     const groups = node.graph._groups || [];
-    const x = node.pos[0];
-    const y = node.pos[1];
+    let bestGroup = null;
+    let minArea = Infinity;
+
     for (const group of groups) {
-        if (x >= group.pos[0] && x <= (group.pos[0] + group.size[0]) &&
-            y >= group.pos[1] && y <= (group.pos[1] + group.size[1])) {
-            return group;
+        if (isNodeInsideGroup(node, group)) {
+            const area = (group.size[0] || 0) * (group.size[1] || 0);
+            if (area < minArea) {
+                minArea = area;
+                bestGroup = group;
+            }
         }
     }
-    return null;
+    return bestGroup;
 }
 
-// 辅助函数：控制整个 Group 内部所有节点的启用状态
+// 辅助函数：控制目标 Group 内部归属节点的启用/Bypass 状态
 function setGroupBypassState(graph, group, bypass) {
-    if (!group || !graph) return;
-    const nodesInGroup = graph._nodes.filter(node => {
-        const x = node.pos[0];
-        const y = node.pos[1];
-        return (x >= group.pos[0] && x <= (group.pos[0] + group.size[0]) &&
-                y >= group.pos[1] && y <= (group.pos[1] + group.size[1]));
-    });
-    for (const node of nodesInGroup) {
-        if (node.type === "AnimaDynamicGroupSwitch") continue; // 跳过自身
-        // mode 0 = Active (开启), mode 4 = Bypass (变灰关闭)
-        node.mode = bypass ? 4 : 0; 
+    if (!group || !graph || !graph._nodes) return;
+    for (const node of graph._nodes) {
+        if (!node || node.type === "AnimaDynamicGroupSwitch") continue; // 跳过自身
+        if (getGroupOfNode(node) === group) {
+            // mode 0 = Active (开启), mode 4 = Bypass (变灰关闭)
+            node.mode = bypass ? 4 : 0;
+        }
     }
 }
 
@@ -35,29 +48,29 @@ app.registerExtension({
     name: "Anima.AnimaDynamicGroupSwitch",
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
         if (nodeData.name === "AnimaDynamicGroupSwitch") {
-            
             const onNodeCreated = nodeType.prototype.onNodeCreated;
             nodeType.prototype.onNodeCreated = function () {
                 if (onNodeCreated) onNodeCreated.apply(this, arguments);
-                
-                // ✨ 已在此处完全删除了 ➕ Add Style Slot 和 ➖ Remove Style Slot 按钮
-                
-                this.updateGroupLabels();
+                this._animaConnTimer = null;
+                this._animaConfigTimer = null;
+                this._animaLastOptionsSig = "";
+                this.updateGroupLabels(true);
             };
 
             // 核心刷新：更新插槽名称与原生选择框选项
-            nodeType.prototype.updateGroupLabels = function () {
+            nodeType.prototype.updateGroupLabels = function (forceResize = false) {
                 if (!this.inputs || !this.graph) return;
-                let comboOptions = [];
-                
+                const comboOptions = [];
+                let hasChanges = false;
+
                 for (let i = 0; i < this.inputs.length; i++) {
                     const inputSlot = this.inputs[i];
                     const inputName = `text_${i + 1}`;
-                    inputSlot.name = inputName; 
-                    
+                    inputSlot.name = inputName;
+
                     let groupName = "Unconnected";
-                    if (inputSlot.link !== null) {
-                        const link = this.graph.links[inputSlot.link];
+                    if (inputSlot.link !== null && inputSlot.link !== undefined) {
+                        const link = this.graph.links && this.graph.links[inputSlot.link];
                         if (link) {
                             const originNode = this.graph.getNodeById(link.origin_id);
                             const group = getGroupOfNode(originNode);
@@ -66,54 +79,105 @@ app.registerExtension({
                             }
                         }
                     }
-                    
-                    inputSlot.label = `${inputName} [${groupName}]`;
+
+                    const newLabel = `${inputName} [${groupName}]`;
+                    if (inputSlot.label !== newLabel) {
+                        inputSlot.label = newLabel;
+                        hasChanges = true;
+                    }
                     comboOptions.push(`${i + 1}: ${groupName}`);
                 }
-                
-                // 🌟 直接更新纯正原生选择框的下拉列表值
-                const switchWidget = this.widgets.find(w => w.name === "active_style");
+
+                const optionsSig = comboOptions.join("|");
+                if (this._animaLastOptionsSig !== optionsSig) {
+                    this._animaLastOptionsSig = optionsSig;
+                    hasChanges = true;
+                }
+
+                // 更新原生选择框的下拉列表值，并在分组改名时优先按槽位索引保留选中项
+                const switchWidget = this.widgets && this.widgets.find(w => w.name === "active_style");
                 if (switchWidget) {
                     switchWidget.options.values = comboOptions;
                     if (!comboOptions.includes(switchWidget.value)) {
-                        switchWidget.value = comboOptions[0] || "";
+                        const prevIdx = parseInt(String(switchWidget.value || "").split(":")[0], 10);
+                        if (!isNaN(prevIdx) && prevIdx >= 1 && prevIdx <= comboOptions.length) {
+                            switchWidget.value = comboOptions[prevIdx - 1];
+                        } else {
+                            switchWidget.value = comboOptions[0] || "";
+                        }
+                        hasChanges = true;
                     }
                 }
-                
-                this.setSize(this.computeSize());
-                this.setDirtyCanvas(true, true);
+
+                if (forceResize || hasChanges) {
+                    this.setSize(this.computeSize());
+                    this.setDirtyCanvas(true, true);
+                }
             };
 
-            // 一键执行组的亮起/变灰控制
+            // 一键执行组的亮起/变灰控制（分两阶段执行，防止同一分组连接多个插槽时激活状态被覆盖）
             nodeType.prototype.applyGroupBypassLogic = function (selectedValue) {
                 if (!this.graph || !this.inputs || !selectedValue) return;
-                const activeIdx = parseInt(String(selectedValue).split(":")[0]);
+                const activeIdx = parseInt(String(selectedValue).split(":")[0], 10);
                 if (isNaN(activeIdx)) return;
-                
+
+                const bypassGroups = new Set();
+                const activeGroups = new Set();
+
                 for (let i = 0; i < this.inputs.length; i++) {
                     const inputSlot = this.inputs[i];
-                    if (inputSlot.link !== null) {
-                        const link = this.graph.links[inputSlot.link];
+                    if (inputSlot.link !== null && inputSlot.link !== undefined) {
+                        const link = this.graph.links && this.graph.links[inputSlot.link];
                         if (link) {
                             const originNode = this.graph.getNodeById(link.origin_id);
                             const group = getGroupOfNode(originNode);
                             if (group) {
-                                const shouldBypass = (i + 1) !== activeIdx;
-                                setGroupBypassState(this.graph, group, shouldBypass);
+                                if (i + 1 === activeIdx) {
+                                    activeGroups.add(group);
+                                } else {
+                                    bypassGroups.add(group);
+                                }
                             }
                         }
                     }
                 }
+
+                // 第一阶段：将所有非激活槽位关联的 Group 设为 Bypass (mode = 4)
+                for (const group of bypassGroups) {
+                    setGroupBypassState(this.graph, group, true);
+                }
+
+                // 第二阶段：将激活槽位关联的 Group 设为 Active (mode = 0)，确保多插槽连同组时保持开启
+                for (const group of activeGroups) {
+                    setGroupBypassState(this.graph, group, false);
+                }
+
                 this.setDirtyCanvas(true, true);
             };
 
-            // 监听连线变动
+            // 鼠标悬停或按下时轻量同步分组标签，确保画布上分组改名或移动节点后下拉框立即反映最新名称
+            const onMouseEnter = nodeType.prototype.onMouseEnter;
+            nodeType.prototype.onMouseEnter = function () {
+                if (onMouseEnter) onMouseEnter.apply(this, arguments);
+                this.updateGroupLabels(false);
+            };
+
+            const onMouseDown = nodeType.prototype.onMouseDown;
+            nodeType.prototype.onMouseDown = function () {
+                this.updateGroupLabels(false);
+                if (onMouseDown) return onMouseDown.apply(this, arguments);
+            };
+
+            // 监听连线变动（带防抖与定时器清理）
             const onConnectionsChange = nodeType.prototype.onConnectionsChange;
             nodeType.prototype.onConnectionsChange = function () {
                 if (onConnectionsChange) onConnectionsChange.apply(this, arguments);
-                setTimeout(() => { 
-                    this.updateGroupLabels(); 
-                    const switchWidget = this.widgets.find(w => w.name === "active_style");
+                if (this._animaConnTimer) clearTimeout(this._animaConnTimer);
+                this._animaConnTimer = setTimeout(() => {
+                    this._animaConnTimer = null;
+                    if (!this.graph) return;
+                    this.updateGroupLabels();
+                    const switchWidget = this.widgets && this.widgets.find(w => w.name === "active_style");
                     if (switchWidget) this.applyGroupBypassLogic(switchWidget.value);
                 }, 50);
             };
@@ -122,9 +186,12 @@ app.registerExtension({
             const onConfigure = nodeType.prototype.onConfigure;
             nodeType.prototype.onConfigure = function () {
                 if (onConfigure) onConfigure.apply(this, arguments);
-                setTimeout(() => { 
-                    this.updateGroupLabels(); 
-                    const switchWidget = this.widgets.find(w => w.name === "active_style");
+                if (this._animaConfigTimer) clearTimeout(this._animaConfigTimer);
+                this._animaConfigTimer = setTimeout(() => {
+                    this._animaConfigTimer = null;
+                    if (!this.graph) return;
+                    this.updateGroupLabels();
+                    const switchWidget = this.widgets && this.widgets.find(w => w.name === "active_style");
                     if (switchWidget) this.applyGroupBypassLogic(switchWidget.value);
                 }, 150);
             };
@@ -136,6 +203,20 @@ app.registerExtension({
                 if (name === "active_style") {
                     this.applyGroupBypassLogic(value);
                 }
+            };
+
+            // 节点销毁时清理挂起的定时器，防止内存泄漏
+            const onRemoved = nodeType.prototype.onRemoved;
+            nodeType.prototype.onRemoved = function () {
+                if (this._animaConnTimer) {
+                    clearTimeout(this._animaConnTimer);
+                    this._animaConnTimer = null;
+                }
+                if (this._animaConfigTimer) {
+                    clearTimeout(this._animaConfigTimer);
+                    this._animaConfigTimer = null;
+                }
+                if (onRemoved) onRemoved.apply(this, arguments);
             };
         }
     }
